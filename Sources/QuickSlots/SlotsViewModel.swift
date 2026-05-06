@@ -456,7 +456,7 @@ final class SlotsViewModel: ObservableObject {
     /// Wipes all persisted state and restores defaults. Settings → Reset App calls this
     /// after a two-click confirmation.
     func resetAll() {
-        let domain = Bundle.main.bundleIdentifier ?? "com.tracedominguez.QuickSlots"
+        let domain = Bundle.main.bundleIdentifier ?? "io.github.mrtraced.quickslots"
         defaults.removePersistentDomain(forName: domain)
         defaults.synchronize()
 

@@ -1,12 +1,12 @@
 name: QuickSlots
 options:
-  bundleIdPrefix: com.tracedominguez
+  bundleIdPrefix: io.github.mrtraced
   deploymentTarget:
     macOS: "26.0"
 settings:
   SWIFT_VERSION: "5.9"
-  MARKETING_VERSION: "0.1.0"
-  CURRENT_PROJECT_VERSION: "1"
+  MARKETING_VERSION: "0.1.1"
+  CURRENT_PROJECT_VERSION: "2"
 targets:
   QuickSlots:
     type: application
@@ -16,7 +16,7 @@ targets:
     settings:
       INFOPLIST_FILE: Sources/QuickSlots/Info.plist
       PRODUCT_NAME: QuickSlots
-      PRODUCT_BUNDLE_IDENTIFIER: com.tracedominguez.QuickSlots
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.mrtraced.quickslots
       GENERATE_INFOPLIST_FILE: NO
       CODE_SIGN_STYLE: Automatic
       CODE_SIGN_IDENTITY: "-"
