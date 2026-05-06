@@ -7,3 +7,10 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 dist/
+
+# Source artwork lives at the repo root for easy editing; the only thing
+# the app needs is what's already inside Sources/QuickSlots/Assets.xcassets.
+*.pxd
+quickshots-*.png
+quickshots-*.icns
+quickslots-menubar-icon.svg

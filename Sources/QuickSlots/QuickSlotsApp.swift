@@ -59,12 +59,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = statusItem.button else { return }
-        if let image = NSImage(systemSymbolName: "calendar.badge.clock",
-                               accessibilityDescription: "QuickSlots") {
+        // Prefer the bundled vector menu-bar icon (Assets.xcassets/MenuBarIcon).
+        // SF Symbol is a fallback for when the asset catalog isn't available
+        // (e.g. running unbundled during dev), and "QS" is a final fallback so
+        // the status item is at least clickable.
+        if let image = NSImage(named: "MenuBarIcon") {
+            image.isTemplate = true
+            // Status-bar icons render best when sized to ~18pt; the source SVG
+            // viewBox is 20×20, so we set an explicit point size to keep optical
+            // alignment consistent regardless of the asset's natural dimensions.
+            image.size = NSSize(width: 18, height: 18)
+            button.image = image
+        } else if let image = NSImage(systemSymbolName: "calendar.badge.clock",
+                                      accessibilityDescription: "QuickSlots") {
             image.isTemplate = true
             button.image = image
         } else {
-            // Fallback so the icon is at least clickable even if SF Symbol is missing
             button.title = "QS"
         }
         button.action = #selector(togglePanel(_:))
