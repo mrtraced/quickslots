@@ -3,7 +3,17 @@ import EventKit
 import Foundation
 import SwiftUI
 
+extension Notification.Name {
+    /// Posted by `SlotsViewModel` when state that affects the popover's size changes.
+    /// `AppDelegate` listens and refits the panel — needed because our hosting controller
+    /// isn't the panel's `contentViewController` (the panel's `contentView` is an
+    /// `NSVisualEffectView` for the glass backdrop), so `sizingOptions` doesn't reliably
+    /// auto-resize the window.
+    static let qsContentSizeMayHaveChanged = Notification.Name("QuickSlots.contentSizeMayHaveChanged")
+}
+
 enum AppScreen {
+    case welcome
     case access
     case onboardingCalendars
     case main
@@ -44,7 +54,12 @@ final class SlotsViewModel: ObservableObject {
             recompute()
         }
     }
-    @Published var screen: AppScreen = .access
+    @Published var screen: AppScreen = .welcome {
+        didSet {
+            guard !initializing else { return }
+            postResizeRequest()
+        }
+    }
     @Published var hasAccess: Bool = false
     @Published var days: [DaySlots] = []
     @Published var toggled: Set<String> = []
@@ -85,22 +100,42 @@ final class SlotsViewModel: ObservableObject {
             defaults.set(favoriteTZIDs, forKey: kFavoriteTZIDs)
         }
     }
-    @Published var density: Double = 0.85 {
+    /// Session-only opt-in to append the Fantastical booking URL. Defaults to off so the
+    /// pasted message is just the times; user ticks the checkbox before Copy when they
+    /// also want to expose the booking link.
+    @Published var includeFantasticalLink: Bool = false
+    @Published var density: Double = 0.90 {
         didSet {
             guard !initializing else { return }
             defaults.set(density, forKey: kDensity)
+            postResizeRequest()
         }
     }
-    @Published var windowWidth: Double = 340 {
+    /// How many slot cells fit per row. Window width is derived from this so the grid
+    /// stays aligned and the user picks intent ("show me 4 columns") instead of dialing
+    /// pixel widths. Range 3–6.
+    @Published var columns: Int = 4 {
         didSet {
             guard !initializing else { return }
-            defaults.set(windowWidth, forKey: kWindowWidth)
+            defaults.set(columns, forKey: kColumns)
+            postResizeRequest()
         }
     }
-    static let defaultWindowWidth: Double = 340
-    static let minWindowWidth: Double = 280
-    /// Max width: enough for ~5 timeslots at default density (5 × 78 + 4 × 5 + padding margin)
-    static let maxWindowWidth: Double = 480
+
+    /// Visual cell metrics. These mirror the values in `BlockChip` so width calculations
+    /// in this file produce the exact width the FlowLayout will pack into.
+    static let cellWidthBase: CGFloat = 78
+    static let cellSpacingBase: CGFloat = 5
+    static let blocksContentHorizontalPadding: CGFloat = 24  // 12pt each side
+
+    /// Derived from `columns` and `density`. SwiftUI re-reads this on every published
+    /// change to either, so the panel naturally resnaps to the new width.
+    var windowWidth: Double {
+        let cw = Self.cellWidthBase * CGFloat(density)
+        let sp = Self.cellSpacingBase * CGFloat(density)
+        let inner = CGFloat(columns) * cw + CGFloat(max(0, columns - 1)) * sp
+        return Double(inner + Self.blocksContentHorizontalPadding)
+    }
 
     private let calendar = CalendarService()
     private let defaults = UserDefaults.standard
@@ -117,7 +152,7 @@ final class SlotsViewModel: ObservableObject {
     private let kRecipientTZ = "recipientTZID"
     private let kFavoriteTZIDs = "favoriteTZIDs"
     private let kDensity = "density"
-    private let kWindowWidth = "windowWidth"
+    private let kColumns = "columns"
     private let sessionTTL: TimeInterval = 15 * 60
 
     static let defaultFavoriteTZs: [String] = [
@@ -145,11 +180,33 @@ final class SlotsViewModel: ObservableObject {
             favoriteTZIDs = Self.defaultFavoriteTZs
         }
         let storedDensity = defaults.double(forKey: kDensity)
-        if storedDensity >= 0.7 && storedDensity <= 1.2 { density = storedDensity }
-        let storedWidth = defaults.double(forKey: kWindowWidth)
-        if storedWidth >= Self.minWindowWidth && storedWidth <= Self.maxWindowWidth {
-            windowWidth = storedWidth
+        if storedDensity >= 0.7 && storedDensity <= 1.2 {
+            // Snap stored continuous values to nearest discrete bucket so the segmented
+            // picker always has a matching selection.
+            let buckets = [0.75, 0.90, 1.10]
+            density = buckets.min(by: { abs($0 - storedDensity) < abs($1 - storedDensity) }) ?? 0.90
         }
+        let storedCols = defaults.integer(forKey: kColumns)
+        if storedCols >= 3 && storedCols <= 6 { columns = storedCols }
+
+        // Eager auth peek so we don't flash the .access prompt every launch when access
+        // is already granted. EKAuthorizationStatus is cheap and synchronous; if it's
+        // already `fullAccess` and onboarding is done, start on the main screen and let
+        // bootstrap fill data in. Otherwise the .task in ContentView still drives the
+        // proper request flow.
+        let prelaunchStatus = calendar.authorizationStatus()
+        let prelaunchGranted: Bool
+        if #available(macOS 14.0, *) {
+            prelaunchGranted = (prelaunchStatus == .fullAccess)
+        } else {
+            prelaunchGranted = (prelaunchStatus == .authorized)
+        }
+        if prelaunchGranted && defaults.bool(forKey: kOnboarded) {
+            screen = .main
+            hasAccess = true
+        }
+        // else: stay on .welcome (the default). User clicks "Get Started" to proceed.
+
         initializing = false
         // Bootstrap runs from view's .task — don't fire here too (caused contention/hangs)
     }
@@ -194,6 +251,30 @@ final class SlotsViewModel: ObservableObject {
         bootstrapInFlight = true
         defer { bootstrapInFlight = false }
 
+        // On the welcome screen, wait for the user to click Continue. Don't auto-prompt
+        // for calendar access — it's part of the guided flow.
+        if screen == .welcome { return }
+
+        let status = calendar.authorizationStatus()
+        let granted: Bool
+        if #available(macOS 14.0, *) {
+            granted = (status == .fullAccess)
+        } else {
+            granted = (status == .authorized)
+        }
+        if granted {
+            await runGrantedFlow()
+        } else if status == .notDetermined {
+            await requestAccess()
+        } else {
+            screen = .access
+        }
+    }
+
+    /// Called when the user clicks "Get Started" on the welcome screen. Routes them to
+    /// either the OS access prompt (first launch / not granted) or straight to the
+    /// calendar picker (already granted, e.g. after a reset).
+    func continueFromWelcome() async {
         let status = calendar.authorizationStatus()
         let granted: Bool
         if #available(macOS 14.0, *) {
@@ -304,7 +385,6 @@ final class SlotsViewModel: ObservableObject {
     }
 
     func openSettings() { screen = .settings }
-    func resetWindowSize() { windowWidth = Self.defaultWindowWidth }
     func closeSettings() {
         persistCalendarSelection()
         persistFantasticalURLs()
@@ -362,6 +442,44 @@ final class SlotsViewModel: ObservableObject {
             }
         )
         dataVersion &+= 1
+        postResizeRequest()
+    }
+
+    /// Tells AppDelegate to refit the panel after SwiftUI re-renders. Called from any
+    /// @Published change that affects the popover's intrinsic size.
+    private func postResizeRequest() {
+        NotificationCenter.default.post(name: .qsContentSizeMayHaveChanged, object: nil)
+    }
+
+    // MARK: Reset
+
+    /// Wipes all persisted state and restores defaults. Settings → Reset App calls this
+    /// after a two-click confirmation.
+    func resetAll() {
+        let domain = Bundle.main.bundleIdentifier ?? "com.tracedominguez.QuickSlots"
+        defaults.removePersistentDomain(forName: domain)
+        defaults.synchronize()
+
+        // Suspend the @Published didSets so we don't write the just-cleared keys back.
+        initializing = true
+        defer { initializing = false }
+
+        toggled.removeAll()
+        expandedEvents.removeAll()
+        duration = 25
+        dayCount = 3
+        columns = 4
+        density = 0.90
+        optMode = .out
+        fantasticalURL25 = ""
+        fantasticalURL40 = ""
+        fantasticalURL55 = ""
+        favoriteTZIDs = Self.defaultFavoriteTZs
+        recipientTZID = nil
+        includeFantasticalLink = false
+        enabledCalendarIDs = Set(allCalendars.map(\.id))
+        screen = .welcome
+        recompute()
     }
 
     // MARK: Display duration mapping (delegates to SlotEngine)
@@ -408,16 +526,100 @@ final class SlotsViewModel: ObservableObject {
 
     // MARK: Display
 
+    /// Maps each event's id → its smallest containing event's id, for events fully nested
+    /// inside another (start ≥ outer.start, end ≤ outer.end, strictly shorter). A nested
+    /// event is hidden until its container is expanded — without this, a "9a–3p Block"
+    /// next to a "1–2p Standup" inside it shows two overlapping chips that the user can't
+    /// reason about.
+    private func containmentMap(for blocks: [TimeBlock]) -> [String: String] {
+        var map: [String: String] = [:]
+        let events = blocks.filter { $0.isEvent }
+        for event in events {
+            var bestParent: TimeBlock? = nil
+            for candidate in events where candidate.id != event.id {
+                guard candidate.start <= event.start,
+                      candidate.end >= event.end,
+                      candidate.duration > event.duration else { continue }
+                if bestParent == nil || candidate.duration < bestParent!.duration {
+                    bestParent = candidate
+                }
+            }
+            if let p = bestParent { map[event.id] = p.id }
+        }
+        return map
+    }
+
     func displayBlocks(for day: DaySlots) -> [TimeBlock] {
+        let parentMap = containmentMap(for: day.blocks)
         var out: [TimeBlock] = []
         for block in day.blocks {
-            if case .event(let title) = block.kind, expandedEvents.contains(block.id) {
-                out.append(contentsOf: subSlots(for: block, title: title))
+            if case .event(let title) = block.kind {
+                // Nested events are owned by their parent's expansion path: when the
+                // parent is expanded, `expandedContents` is responsible for inserting
+                // them (or recursively expanding them); when the parent is collapsed,
+                // they shouldn't render. Either way, skip them here — without this
+                // skip, a child event got appended twice (SwiftUI complained with
+                // "ID … occurs multiple times within the collection").
+                if parentMap[block.id] != nil { continue }
+                if expandedEvents.contains(block.id) {
+                    out.append(contentsOf: expandedContents(
+                        for: block, title: title,
+                        allBlocks: day.blocks, parentMap: parentMap
+                    ))
+                } else {
+                    out.append(block)
+                }
             } else {
                 out.append(block)
             }
         }
         return out.sorted { $0.start < $1.start }
+    }
+
+    /// Sub-slots for an expanded event, with sub-slots that fall inside a child event's
+    /// time range removed and the children spliced in instead. Children that are also
+    /// expanded recurse, so a 9a–3p block expanded with a 1–2p standup expanded inside it
+    /// produces sub-slots ▸ standup-sub-slots ▸ sub-slots in start-time order.
+    private func expandedContents(
+        for event: TimeBlock,
+        title: String,
+        allBlocks: [TimeBlock],
+        parentMap: [String: String]
+    ) -> [TimeBlock] {
+        let children = allBlocks.filter { $0.isEvent && parentMap[$0.id] == event.id }
+        let childRanges = children.map { ($0.start, $0.end) }
+
+        var result: [TimeBlock] = []
+        for slot in subSlots(for: event, title: title) {
+            let overlapsChild = childRanges.contains { range in
+                slot.start < range.1 && slot.end > range.0
+            }
+            if !overlapsChild { result.append(slot) }
+        }
+        for child in children {
+            guard let childTitle = child.title else { result.append(child); continue }
+            if expandedEvents.contains(child.id) {
+                result.append(contentsOf: expandedContents(
+                    for: child, title: childTitle,
+                    allBlocks: allBlocks, parentMap: parentMap
+                ))
+            } else {
+                result.append(child)
+            }
+        }
+        return result
+    }
+
+    /// Event ids that are currently visible *because* their container is expanded — i.e.
+    /// they should render with the nested-event styling (orange border on the regular
+    /// event background).
+    func nestedEventIDs(for day: DaySlots) -> Set<String> {
+        let parentMap = containmentMap(for: day.blocks)
+        var ids: Set<String> = []
+        for (childID, parentID) in parentMap {
+            if expandedEvents.contains(parentID) { ids.insert(childID) }
+        }
+        return ids
     }
 
     func firstSubSlotIDs(for day: DaySlots) -> Set<String> {
@@ -527,7 +729,34 @@ final class SlotsViewModel: ObservableObject {
 
     func handleLongPress(_ block: TimeBlock) {
         if let pid = block.parentEventID {
-            expandedEvents.remove(pid)
+            cascadeCollapse(eventID: pid)
+        }
+    }
+
+    /// Collapses an event and every event nested inside it (transitively), and clears
+    /// any sub-slot toggles that were tied to those events. Without the cascade, a user
+    /// who expanded "9a–3p Block" → expanded "1–2p Standup" inside, then long-pressed
+    /// the outer block, would see the inner expansion stick around in stored state and
+    /// flicker back if they later re-expanded the outer block.
+    private func cascadeCollapse(eventID: String) {
+        guard let day = days.first(where: { d in
+            d.blocks.contains(where: { $0.id == eventID && $0.isEvent })
+        }) else {
+            expandedEvents.remove(eventID)
+            toggled = toggled.filter { !$0.hasSuffix("-s:\(eventID)") }
+            return
+        }
+        let parentMap = containmentMap(for: day.blocks)
+        var ids: [String] = [eventID]
+        var head = 0
+        while head < ids.count {
+            let cur = ids[head]; head += 1
+            ids.append(contentsOf: parentMap.compactMap { $0.value == cur ? $0.key : nil })
+        }
+        for id in ids {
+            expandedEvents.remove(id)
+            // Sub-slot ids end with "-s:<eventID>" (see TimeBlock.kindKey).
+            toggled = toggled.filter { !$0.hasSuffix("-s:\(id)") }
         }
     }
 
@@ -656,22 +885,27 @@ final class SlotsViewModel: ObservableObject {
                   tz.identifier != localTZ.identifier else { return nil }
             return tz
         }()
+        let recipientAbbr = recipientTZ?.abbreviation() ?? recipientTZ?.identifier ?? ""
         for day in days {
             let slots = openSlots(for: day)
             let ranges = collapseToRanges(slots)
             guard !ranges.isEmpty else { continue }
+            if any { lines.append("") }  // blank line between days
             any = true
             let label = Self.dayLabelFmt.string(from: day.date)
-            lines.append("\(label): \(formatRangesInTZ(ranges, tz: localTZ)) \(localTZAbbrev)")
+            lines.append("\(label):")
+            lines.append("\(localTZAbbrev): \(formatRangesInTZ(ranges, tz: localTZ))")
             if let rtz = recipientTZ {
-                lines.append("OR \(formatRangesInTZ(ranges, tz: rtz)) \(rtz.abbreviation() ?? rtz.identifier) (for you)")
+                lines.append("\(recipientAbbr): \(formatRangesInTZ(ranges, tz: rtz))")
             }
         }
         if !any { lines.append("(no openings found)") }
-        let url = fantasticalURLForCurrentDuration
-        if !url.isEmpty {
-            lines.append("")
-            lines.append("Or grab a time directly: \(url)")
+        if includeFantasticalLink {
+            let url = fantasticalURLForCurrentDuration
+            if !url.isEmpty {
+                lines.append("")
+                lines.append("Or grab a time directly: \(url)")
+            }
         }
         return lines.joined(separator: "\n")
     }
@@ -693,8 +927,8 @@ final class SlotsViewModel: ObservableObject {
         ]
 
         body.append(NSAttributedString(string: "I have availability for a ", attributes: baseAttrs))
-        body.append(NSAttributedString(string: "\(displayDuration)-minute", attributes: boldAttrs))
-        body.append(NSAttributedString(string: " call on any of the following:\n\n", attributes: baseAttrs))
+        body.append(NSAttributedString(string: "\(displayDuration)-minute call", attributes: boldAttrs))
+        body.append(NSAttributedString(string: " on any of the following:\n\n", attributes: baseAttrs))
 
         let localTZ = TimeZone.current
         let recipientTZ: TimeZone? = {
@@ -702,38 +936,45 @@ final class SlotsViewModel: ObservableObject {
                   tz.identifier != localTZ.identifier else { return nil }
             return tz
         }()
+        let recipientAbbr = recipientTZ?.abbreviation() ?? recipientTZ?.identifier ?? ""
 
         var any = false
         for day in days {
             let slots = openSlots(for: day)
             let ranges = collapseToRanges(slots)
             guard !ranges.isEmpty else { continue }
+            if any {
+                body.append(NSAttributedString(string: "\n", attributes: baseAttrs))
+            }
             any = true
             let label = Self.dayLabelFmt.string(from: day.date)
-            body.append(NSAttributedString(string: "\(label):", attributes: boldAttrs))
-            body.append(NSAttributedString(string: " \(formatRangesInTZ(ranges, tz: localTZ)) ", attributes: baseAttrs))
-            body.append(NSAttributedString(string: localTZAbbrev, attributes: mutedAttrs))
-            body.append(NSAttributedString(string: "\n", attributes: baseAttrs))
+            body.append(NSAttributedString(string: "\(label):\n", attributes: boldAttrs))
+            body.append(NSAttributedString(string: "\(localTZAbbrev): ", attributes: mutedAttrs))
+            body.append(NSAttributedString(
+                string: "\(formatRangesInTZ(ranges, tz: localTZ))\n", attributes: baseAttrs
+            ))
             if let rtz = recipientTZ {
-                body.append(NSAttributedString(string: "OR ", attributes: mutedAttrs))
-                body.append(NSAttributedString(string: "\(formatRangesInTZ(ranges, tz: rtz)) ", attributes: baseAttrs))
-                body.append(NSAttributedString(string: "\(rtz.abbreviation() ?? rtz.identifier) (for you)", attributes: mutedAttrs))
-                body.append(NSAttributedString(string: "\n", attributes: baseAttrs))
+                body.append(NSAttributedString(string: "\(recipientAbbr): ", attributes: mutedAttrs))
+                body.append(NSAttributedString(
+                    string: "\(formatRangesInTZ(ranges, tz: rtz))\n", attributes: baseAttrs
+                ))
             }
         }
         if !any {
             body.append(NSAttributedString(string: "(no openings found)", attributes: mutedAttrs))
         }
-        let url = fantasticalURLForCurrentDuration
-        if !url.isEmpty {
-            body.append(NSAttributedString(string: "\nOr grab a time directly: ", attributes: baseAttrs))
-            let linkAttrs: [NSAttributedString.Key: Any] = [
-                .font: base,
-                .paragraphStyle: para,
-                .link: URL(string: url) as Any,
-                .foregroundColor: NSColor.linkColor
-            ]
-            body.append(NSAttributedString(string: url, attributes: linkAttrs))
+        if includeFantasticalLink {
+            let url = fantasticalURLForCurrentDuration
+            if !url.isEmpty {
+                body.append(NSAttributedString(string: "\nOr grab a time directly: ", attributes: baseAttrs))
+                let linkAttrs: [NSAttributedString.Key: Any] = [
+                    .font: base,
+                    .paragraphStyle: para,
+                    .link: URL(string: url) as Any,
+                    .foregroundColor: NSColor.linkColor
+                ]
+                body.append(NSAttributedString(string: url, attributes: linkAttrs))
+            }
         }
         return body
     }

@@ -5,14 +5,20 @@ struct ContentView: View {
     @StateObject private var vm = SlotsViewModel()
 
     var body: some View {
-        VStack(spacing: 0) {
+        ZStack {
             switch vm.screen {
+            case .welcome:
+                WelcomeView(vm: vm)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
             case .access:
                 accessPrompt
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
             case .onboardingCalendars:
                 CalendarPickerView(vm: vm, isOnboarding: true)
+                    .transition(.opacity)
             case .settings:
                 CalendarPickerView(vm: vm, isOnboarding: false)
+                    .transition(.opacity)
             case .main:
                 mainView
                     // Force a clean re-render when days populate. Without this, the first
@@ -21,9 +27,21 @@ struct ContentView: View {
                     // they round-trip through Settings, which toggles `screen` and rebuilds
                     // the subtree. Bumping `dataVersion` here matches that effect.
                     .id(vm.dataVersion)
+                    .transition(.opacity)
             }
         }
+        // Short enough that gear → settings doesn't feel laggy, long enough to read as
+        // a transition rather than a snap.
+        .animation(.easeInOut(duration: 0.10), value: vm.screen)
         .frame(width: vm.windowWidth)
+        // The panel's native contentView is an NSVisualEffectView (set up in
+        // QuickSlotsApp), which paints the live blur ("liquid glass") behind everything.
+        // We just need a thin border on top here for definition. Clear background lets
+        // the visual effect show through.
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+        )
         .task { await vm.bootstrap() }
     }
 
@@ -48,14 +66,16 @@ struct ContentView: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .focusable(false)
                 .keyboardShortcut("r", modifiers: [.command])
                 .help("Refresh & reset toggles (⌘R)")
                 Button(action: vm.openSettings) {
                     Image(systemName: "gearshape")
                         .font(.system(size: 12))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .focusable(false)
                 .keyboardShortcut(",", modifiers: [.command])
                 .help("Calendar settings (⌘,)")
             }
@@ -178,6 +198,19 @@ struct ContentView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .transition(.opacity)
+            }
+            if !vm.fantasticalURLForCurrentDuration.isEmpty {
+                Toggle(isOn: $vm.includeFantasticalLink) {
+                    Text("link")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .fixedSize()
+                .help("Append the Fantastical booking link below the times")
             }
             Button("Copy") { vm.copyToClipboard() }
                 .keyboardShortcut("c", modifiers: [.command])
@@ -303,6 +336,7 @@ struct DayRow: View {
     var body: some View {
         let blocks = vm.displayBlocks(for: day)
         let firstSubs = vm.firstSubSlotIDs(for: day)
+        let nestedIDs = vm.nestedEventIDs(for: day)
         VStack(alignment: .leading, spacing: 6) {
             Text(Self.dayFmt.string(from: day.date).uppercased())
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -332,13 +366,16 @@ struct DayRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             } else {
-                FlowLayout(spacing: 5) {
+                // Inter-chip spacing must equal the gap absorbed inside multi-cell chips
+                // so single-cell rows above/below a multi-cell event keep the grid aligned.
+                FlowLayout(spacing: BlockChip.baseCellSpacing * CGFloat(vm.density)) {
                     ForEach(blocks) { block in
                         BlockChip(
                             block: block,
                             vm: vm,
                             slotDuration: vm.duration,
-                            isFirstSubOfParent: firstSubs.contains(block.id)
+                            isFirstSubOfParent: firstSubs.contains(block.id),
+                            isNestedEvent: nestedIDs.contains(block.id)
                         )
                     }
                 }
@@ -352,19 +389,40 @@ struct BlockChip: View {
     @ObservedObject var vm: SlotsViewModel
     let slotDuration: Int
     let isFirstSubOfParent: Bool
+    /// True when this is a regular event chip that's only visible because a containing
+    /// event was expanded. Renders with the same fill as a regular event but with an
+    /// orange border so the user can tell it was uncovered, not original.
+    let isNestedEvent: Bool
 
     static let baseCellWidth: CGFloat = 78
     static let baseCellSpacing: CGFloat = 5
     static let baseChipHeight: CGFloat = 30
-    static let gridColumns: Int = 3
 
     private var density: CGFloat { CGFloat(vm.density) }
 
-    /// All chips are 1 grid cell — uniform rows. Event titles truncate; full title in tooltip.
-    private var cells: Int { 1 }
+    /// Cell count: 1 for free/sub-slots (which are themselves a single grid step), or
+    /// the rounded number of display-duration steps the block spans for events. A 60-min
+    /// event in a 30-min display grid → 2 cells. Capped at `vm.columns` so an event chip
+    /// never exceeds a single row's width — without this cap, a long meeting (e.g., 8h
+    /// in a 30-min grid = 16 cells ≈ 1300pt) reports a width larger than the panel and
+    /// AppKit's auto-layout solver recursively thrashes resolving the conflict, blowing
+    /// the stack.
+    private var cells: Int {
+        switch block.kind {
+        case .free, .subSlot: return 1
+        case .event:
+            let stepMins = Double(SlotEngine.displayDuration(forInternal: slotDuration))
+            guard stepMins > 0 else { return 1 }
+            let blockMins = block.duration / 60.0
+            let raw = max(1, Int((blockMins / stepMins).rounded()))
+            return min(raw, max(1, vm.columns))
+        }
+    }
 
     private var width: CGFloat {
-        Self.baseCellWidth * density
+        let cellW = Self.baseCellWidth * density
+        let gap = Self.baseCellSpacing * density
+        return cellW * CGFloat(cells) + gap * CGFloat(max(0, cells - 1))
     }
     private var chipHeight: CGFloat { Self.baseChipHeight * density }
     private var timeFontSize: CGFloat { 11 * density }
@@ -397,9 +455,14 @@ struct BlockChip: View {
                         .frame(maxWidth: .infinity)
                         .foregroundStyle(secondaryColor)
                 }
-                .frame(width: width, height: chipHeight)
+                // Padding goes INSIDE the fixed frame so the chip's external size is
+                // exactly `width × chipHeight`. Putting it outside the frame inflated each
+                // chip by 8pt × density on the horizontal axis, which (a) drifted the
+                // grid out of alignment whenever a multi-cell event sat in a row and
+                // (b) made columns=4 only fit 3 chips.
                 .padding(.horizontal, 4 * density)
                 .padding(.vertical, 3 * density)
+                .frame(width: width, height: chipHeight)
                 .background {
                     ZStack {
                         RoundedRectangle(cornerRadius: 5)
@@ -416,7 +479,7 @@ struct BlockChip: View {
                 }
                 .overlay(
                     RoundedRectangle(cornerRadius: 5)
-                        .stroke(strokeColor(included: included), lineWidth: 0.5)
+                        .stroke(strokeColor(included: included), lineWidth: strokeWidth)
                 )
                 .foregroundStyle(foregroundColor(included: included))
                 .contentShape(Rectangle())
@@ -473,7 +536,15 @@ struct BlockChip: View {
         if block.isSubSlot {
             return included ? Color.orange.opacity(0.55) : Color.orange.opacity(0.30)
         }
+        if isNestedEvent {
+            return Color.orange.opacity(0.55)
+        }
         return .clear
+    }
+
+    private var strokeWidth: CGFloat {
+        // Thicker on nested events for visibility — they share the regular event fill.
+        isNestedEvent ? 1.0 : 0.5
     }
 
     private func foregroundColor(included: Bool) -> Color {
@@ -508,6 +579,10 @@ struct BlockChip: View {
 struct CalendarPickerView: View {
     @ObservedObject var vm: SlotsViewModel
     let isOnboarding: Bool
+    /// Settings sections that are infrequently edited collapse by default to keep the
+    /// scroll height manageable on smaller displays. State is per-session.
+    @State private var calendarsExpanded = false
+    @State private var fantasticalExpanded = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -540,86 +615,21 @@ struct CalendarPickerView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 14) {
-                if !isOnboarding {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("DEFAULT BEHAVIOR")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                        Picker("", selection: $vm.optMode) {
-                            ForEach(OptMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        Text(vm.optMode.blurb)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    Divider()
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(vm.groupedCalendars, id: \.source) { group in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(group.source.uppercased())
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                            ForEach(group.items) { cal in
-                                CalendarRow(
-                                    cal: cal,
-                                    enabled: vm.enabledCalendarIDs.contains(cal.id),
-                                    onToggle: { vm.setCalendarEnabled(cal, enabled: $0) }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if !isOnboarding {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("FAVORITE RECIPIENT TIMEZONES")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                        Text("Shown at the top of the recipient TZ menu.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                        FavoriteTZList(vm: vm)
-                    }
-
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("FANTASTICAL OPENINGS")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                        Text("Optional. Appended to copy as a fallback booking link.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-
-                        FantasticalRow(label: "25-min", text: $vm.fantasticalURL25)
-                        FantasticalRow(label: "40-min", text: $vm.fantasticalURL40)
-                        FantasticalRow(label: "55-min", text: $vm.fantasticalURL55)
-                    }
-
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("SIZE")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                        HStack(spacing: 6) {
-                            Text("Smaller").font(.system(size: 9)).foregroundStyle(.tertiary)
-                            Slider(value: $vm.density, in: 0.7...1.2, step: 0.05)
-                            Text("Larger").font(.system(size: 9)).foregroundStyle(.tertiary)
-                        }
-                    }
-
-                }
+            // Sections that may exceed the 80%-screen height cap go inside a scrollable
+            // wrapper. ViewThatFits picks the natural (non-scrolling) layout when content
+            // fits; otherwise the ScrollView takes over so the Save button below stays
+            // reachable.
+            ViewThatFits(in: .vertical) {
+                sectionsContent
+                ScrollView(.vertical, showsIndicators: true) { sectionsContent }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxHeight: maxSectionsHeight)
+            .onChange(of: calendarsExpanded) { _, _ in
+                NotificationCenter.default.post(name: .qsContentSizeMayHaveChanged, object: nil)
+            }
+            .onChange(of: fantasticalExpanded) { _, _ in
+                NotificationCenter.default.post(name: .qsContentSizeMayHaveChanged, object: nil)
+            }
 
             Divider()
 
@@ -633,6 +643,143 @@ struct CalendarPickerView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
+    }
+
+    private var calendarList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(vm.groupedCalendars, id: \.source) { group in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.source.uppercased())
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    ForEach(group.items) { cal in
+                        CalendarRow(
+                            cal: cal,
+                            enabled: vm.enabledCalendarIDs.contains(cal.id),
+                            onToggle: { vm.setCalendarEnabled(cal, enabled: $0) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// All settings sections in display order. Wrapped by the body in a ViewThatFits +
+    /// ScrollView so it can grow naturally up to ~80% of screen, then scroll.
+    @ViewBuilder
+    private var sectionsContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !isOnboarding {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("DEFAULT BEHAVIOR")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Picker("", selection: $vm.optMode) {
+                        ForEach(OptMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text(vm.optMode.blurb)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Divider()
+            }
+
+            if isOnboarding {
+                calendarList
+            } else {
+                DisclosureGroup(isExpanded: $calendarsExpanded) {
+                    calendarList.padding(.top, 6)
+                } label: {
+                    Text("CALENDARS · \(vm.enabledCalendarIDs.count) selected")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if !isOnboarding {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("FAVORITE RECIPIENT TIMEZONES")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Text("Shown at the top of the recipient TZ menu.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    FavoriteTZList(vm: vm)
+                }
+
+                Divider()
+                DisclosureGroup(isExpanded: $fantasticalExpanded) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Optional. Appended to copy as a fallback booking link.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        FantasticalRow(label: "25-min", text: $vm.fantasticalURL25)
+                        FantasticalRow(label: "40-min", text: $vm.fantasticalURL40)
+                        FantasticalRow(label: "55-min", text: $vm.fantasticalURL55)
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Text("FANTASTICAL OPENINGS")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("COLUMNS PER ROW")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Picker("", selection: $vm.columns) {
+                        ForEach(3...6, id: \.self) { Text("\($0)").tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text("Window width follows. 4 fits most days; 5–6 if you keep many events open.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("CELL SIZE")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Picker("", selection: $vm.density) {
+                        Text("Small").tag(0.75)
+                        Text("Default").tag(0.90)
+                        Text("Large").tag(1.10)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("RESET")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    ResetAppButton(vm: vm)
+                    Text("Clears all calendars, preferences, and saved sessions.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Cap so the sections region requests at most ~80% of screen height (matching the
+    /// blocks list cap on the main view). Beyond that, the inner ScrollView takes over.
+    private var maxSectionsHeight: CGFloat {
+        let screen = NSScreen.main?.visibleFrame.height ?? 800
+        return max(280, screen * 0.80 - 100)
     }
 }
 
@@ -736,6 +883,115 @@ extension View {
     }
 }
 
+
+/// First-launch (and post-reset) introduction. Explains what the app does in three
+/// short bullets, then routes the user into either the OS calendar-access prompt or
+/// straight to the calendar picker if access is already granted.
+struct WelcomeView: View {
+    @ObservedObject var vm: SlotsViewModel
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 30))
+                .foregroundStyle(.tint)
+                .padding(.top, 4)
+            Text("QuickSlots")
+                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+            Text("Quickly share when you're free.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 9) {
+                explainRow(
+                    icon: "calendar",
+                    text: "Reads your calendars to find open time on the next few business days."
+                )
+                explainRow(
+                    icon: "checkmark.circle",
+                    text: "Click slots to choose which times to offer; long-press an event to break it into slots."
+                )
+                explainRow(
+                    icon: "doc.on.clipboard",
+                    text: "Copy a formatted message to paste in chat, email, or DMs."
+                )
+            }
+            .padding(.vertical, 4)
+
+            Button {
+                Task { await vm.continueFromWelcome() }
+            } label: {
+                Text("Get Started")
+                    .frame(maxWidth: .infinity)
+            }
+            .keyboardShortcut(.return, modifiers: [])
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 18)
+    }
+
+    private func explainRow(icon: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 14, alignment: .center)
+                .padding(.top, 1)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Two-click reset: first click arms the button (label changes, color reddens, 3s timer
+/// disarms automatically), second click while armed actually wipes state.
+struct ResetAppButton: View {
+    @ObservedObject var vm: SlotsViewModel
+    @State private var armed = false
+    @State private var disarmTask: Task<Void, Never>?
+
+    var body: some View {
+        Button(action: handleTap) {
+            Text(armed ? "Click again to confirm" : "Reset App")
+                .font(.system(size: 11, weight: armed ? .semibold : .regular))
+                .foregroundStyle(armed ? Color.red : Color.primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(armed ? Color.red.opacity(0.12) : Color.secondary.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(armed ? Color.red.opacity(0.5) : Color.clear, lineWidth: 0.5)
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
+
+    private func handleTap() {
+        if armed {
+            disarmTask?.cancel()
+            armed = false
+            vm.resetAll()
+        } else {
+            armed = true
+            disarmTask?.cancel()
+            disarmTask = Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if !Task.isCancelled {
+                    await MainActor.run { armed = false }
+                }
+            }
+        }
+    }
+}
 
 struct HatchPattern: View {
     var stripeSpacing: CGFloat = 4

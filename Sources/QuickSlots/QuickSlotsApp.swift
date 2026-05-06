@@ -20,10 +20,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: QuickSlotsPanel!
     private var hostingController: NSHostingController<ContentView>!
     private var globalClickMonitor: Any?
+    private var sizeObservation: NSKeyValueObservation?
+    private var applyingPanelSize = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
         setupPanel()
+        // The view-model posts this whenever a setting that affects size changes
+        // (day count, density, columns, screen). We refit on a runloop tick later so
+        // SwiftUI has finished its render pass.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleContentSizeMayHaveChanged),
+            name: .qsContentSizeMayHaveChanged,
+            object: nil
+        )
+    }
+
+    @objc private func handleContentSizeMayHaveChanged() {
+        guard panel?.isVisible == true else { return }
+        // Two-pass refit: first runs after the immediate SwiftUI re-render; second
+        // catches any deferred layout (e.g. ScrollView contents that recompute after
+        // their parent settles). Without the second pass, going from 10 → 3 days kept
+        // the panel at the old taller size because fittingSize was read before the
+        // shorter content had finalized.
+        DispatchQueue.main.async { [weak self] in self?.applyPreferredSizeToPanel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.applyPreferredSizeToPanel()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -49,14 +73,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupPanel() {
         hostingController = NSHostingController(rootView: ContentView())
+        // Mirror SwiftUI's intrinsic size into the host's preferredContentSize so we
+        // can observe it and resize the panel whenever content height changes (day count,
+        // event expansion, screen toggle, etc.). Without this the panel keeps whatever
+        // height it was last set to.
+        hostingController.sizingOptions = [.preferredContentSize]
+        sizeObservation = hostingController.observe(
+            \.preferredContentSize, options: [.new]
+        ) { [weak self] _, _ in
+            // Defer to the next runloop tick. Setting frame synchronously inside this
+            // callback can land inside an in-progress SwiftUI display-list render, which
+            // triggers NSView setFrame → autoresizing constraint update → re-entrant
+            // NSISEngine solver → stack overflow.
+            DispatchQueue.main.async { self?.applyPreferredSizeToPanel() }
+        }
 
         panel = QuickSlotsPanel(
             contentRect: NSRect(x: 0, y: 0, width: 340, height: 200),
-            styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless, .resizable],
+            styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
             backing: .buffered,
             defer: false
         )
-        panel.contentViewController = hostingController
+
+        // Liquid glass: an NSVisualEffectView is the panel's native contentView, with
+        // the SwiftUI hosting view layered on top. Bridging NSVisualEffectView through
+        // SwiftUI's `.background(NSViewRepresentable)` caused AppKit's auto-layout solver
+        // to recurse forever (sample(1) caught the app spinning in
+        // `NSViewRepresentable._layoutOptions`); installing it natively avoids the
+        // SwiftUI ↔ AppKit sizing handshake entirely.
+        let backdrop = NSVisualEffectView()
+        backdrop.material = .popover
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        backdrop.isEmphasized = false
+        backdrop.wantsLayer = true
+        backdrop.layer?.cornerRadius = 12
+        backdrop.layer?.masksToBounds = true
+
+        let hostView = hostingController.view
+        hostView.translatesAutoresizingMaskIntoConstraints = false
+        backdrop.addSubview(hostView)
+        // Pin top+leading only. Height/width come from the SwiftUI host's intrinsic
+        // size — which is what `sizingOptions = .preferredContentSize` mirrors. Pinning
+        // all four edges forces hostView to take backdrop's size regardless of SwiftUI's
+        // `.frame(width:)`, so preferredContentSize never changes and the columns picker
+        // appears to do nothing. Since the panel auto-resizes to host's preferred size,
+        // host == backdrop visually anyway.
+        NSLayoutConstraint.activate([
+            hostView.topAnchor.constraint(equalTo: backdrop.topAnchor),
+            hostView.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+        ])
+        panel.contentView = backdrop
+
         panel.isReleasedWhenClosed = false
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -69,8 +137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
-        // Floor on user-initiated resize.
-        panel.minSize = NSSize(width: 280, height: 240)
+        // Auto-resize bounds. Panel isn't user-resizable (no .resizable in styleMask),
+        // but minSize still gates programmatic shrinks via setFrame.
+        panel.minSize = NSSize(width: 200, height: 200)
     }
 
     @objc private func togglePanel(_ sender: Any?) {
@@ -82,30 +151,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showPanel() {
-        sizePanelToContent()
+        applyPreferredSizeToPanel()
         positionPanel()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         installGlobalClickMonitor()
     }
 
-    /// Snaps the panel to SwiftUI's natural content height, capped at 80% of the visible
-    /// screen. The user can still drag the bottom edge to grow it further during a session
-    /// (the next show resnaps to natural size — intentional, so a stale drag from a
-    /// previous open doesn't stick around).
-    private func sizePanelToContent() {
+    /// Resize the panel to match the SwiftUI content's intrinsic height, capped at 80%
+    /// of the visible screen, and keep the top edge anchored to where it was (so the
+    /// panel stays glued to the menu bar instead of drifting away when content shrinks).
+    /// Called both on show and from the preferredContentSize KVO observer so the panel
+    /// tracks every content-driven height change.
+    private func applyPreferredSizeToPanel() {
+        // Reentrancy guard: setFrame can synchronously trigger another preferredContentSize
+        // update via the SwiftUI/AppKit layout chain, which would queue another callback
+        // and snowball.
+        guard !applyingPanelSize else { return }
+        // Invalidate any cached intrinsic size, then flush layout so fittingSize reflects
+        // the *current* SwiftUI tree, not whatever it was before the recent state change.
         let view = hostingController.view
-        let proposedWidth = panel.frame.width
+        view.invalidateIntrinsicContentSize()
+        view.layoutSubtreeIfNeeded()
+        let fitting = view.fittingSize
+        // Use fittingSize alone — `max(fittingSize, preferredContentSize)` lets a stale
+        // preferredContentSize trump a fresh, smaller fittingSize, blocking shrinks.
+        let preferredW = fitting.width
+        let preferredH = fitting.height
+        guard preferredW > 0, preferredH > 0 else { return }
         let screenH = NSScreen.main?.visibleFrame.height ?? 800
         let maxH = screenH * 0.80
-        // fittingSize returns SwiftUI's intrinsic size given the current width; reset
-        // the width constraint first so it's actually consulted.
-        view.setFrameSize(NSSize(width: proposedWidth, height: 1))
-        let fitting = view.fittingSize
-        let h = min(max(fitting.height, 240), maxH)
+        let newH = max(min(preferredH, maxH), 200)
+        let newW = max(preferredW, 200)
         var frame = panel.frame
-        frame.size = NSSize(width: proposedWidth, height: h)
-        panel.setFrame(frame, display: false)
+        let oldH = frame.height
+        if abs(oldH - newH) < 0.5 && abs(frame.width - newW) < 0.5 { return }
+        applyingPanelSize = true
+        defer { applyingPanelSize = false }
+        // NSWindow origins are bottom-left. To keep the top edge fixed as the panel
+        // shrinks/grows, shift origin.y by the height delta.
+        frame.origin.y += (oldH - newH)
+        frame.size = NSSize(width: newW, height: newH)
+        panel.setFrame(frame, display: true, animate: true)
     }
 
     func hidePanel() {
@@ -151,4 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class QuickSlotsPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    /// Snappier resize than the AppKit default (~0.2s) so the popover feels live without
+    /// dragging through the change.
+    override func animationResizeTime(_ newFrame: NSRect) -> TimeInterval { 0.06 }
 }
