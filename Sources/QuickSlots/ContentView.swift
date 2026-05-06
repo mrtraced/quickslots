@@ -1,0 +1,758 @@
+import AppKit
+import SwiftUI
+
+struct ContentView: View {
+    @StateObject private var vm = SlotsViewModel()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            switch vm.screen {
+            case .access:
+                accessPrompt
+            case .onboardingCalendars:
+                CalendarPickerView(vm: vm, isOnboarding: true)
+            case .settings:
+                CalendarPickerView(vm: vm, isOnboarding: false)
+            case .main:
+                mainView
+                    // Force a clean re-render when days populate. Without this, the first
+                    // post-access-grant recompute updates @Published days but the popover
+                    // subtree doesn't always re-evaluate — the user sees "Loading…" until
+                    // they round-trip through Settings, which toggles `screen` and rebuilds
+                    // the subtree. Bumping `dataVersion` here matches that effect.
+                    .id(vm.dataVersion)
+            }
+        }
+        .frame(width: vm.windowWidth)
+        .task { await vm.bootstrap() }
+    }
+
+    private var mainView: some View {
+        VStack(spacing: 0) {
+            mainHeader
+            Divider()
+            blocksList
+            Divider()
+            footer
+        }
+    }
+
+    private var mainHeader: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("QuickSlots")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(action: vm.refresh) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .keyboardShortcut("r", modifiers: [.command])
+                .help("Refresh & reset toggles (⌘R)")
+                Button(action: vm.openSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .keyboardShortcut(",", modifiers: [.command])
+                .help("Calendar settings (⌘,)")
+            }
+            SegmentedTabs(
+                options: [25, 40, 55],
+                labelFor: { "\(SlotsViewModel.displayDuration(for: $0))" },
+                selection: $vm.duration,
+                hotkey: { i in
+                    if i == 0 { return KeyEquivalent("1") }
+                    if i == 1 { return KeyEquivalent("2") }
+                    return KeyEquivalent("3")
+                }
+            )
+            SegmentedTabs(
+                options: Array(3...10),
+                labelFor: { "\($0)" },
+                selection: $vm.dayCount,
+                hotkey: { _ in nil }
+            )
+            HStack {
+                Text("days  ·  \(vm.dateRangeLabel)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    private var accessPrompt: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "calendar.badge.exclamationmark")
+                .font(.system(size: 22))
+                .foregroundStyle(.secondary)
+            Text("Calendar access required")
+                .font(.system(size: 12, weight: .medium))
+            Text("Grant full access in System Settings → Privacy → Calendars.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack {
+                Button("Request") { Task { await vm.requestAccess() } }
+                Button("Open Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private var blocksList: some View {
+        if vm.days.isEmpty || allDaysEmpty {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading calendars…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Button("Reload") {
+                    vm.ensurePopulated()
+                    Task { await vm.bootstrap() }
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else {
+            ViewThatFits(in: .vertical) {
+                blocksContent
+                ScrollView(.vertical, showsIndicators: true) {
+                    blocksContent
+                }
+            }
+            .frame(maxHeight: maxBlocksHeight)
+        }
+    }
+
+    private var allDaysEmpty: Bool {
+        !vm.days.isEmpty && vm.days.allSatisfy { vm.displayBlocks(for: $0).isEmpty }
+    }
+
+    private var blocksContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(vm.days) { day in
+                DayRow(day: day, vm: vm)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var maxBlocksHeight: CGFloat {
+        let screen = NSScreen.main?.visibleFrame.height ?? 800
+        // Cap natural content height so the popover requests at most ~80% of the screen
+        // (minus header+footer chrome). ViewThatFits gives us natural content height —
+        // the panel grows to match — and only when content would exceed this cap does
+        // ScrollView take over. The user can still drag the panel taller than this.
+        return max(300, screen * 0.80 - 160)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            Text(vm.localTZAbbrev)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.tertiary)
+            Image(systemName: "arrow.right")
+                .font(.system(size: 8))
+                .foregroundStyle(.tertiary)
+            RecipientTZMenu(vm: vm)
+            Spacer()
+            if let copied = vm.lastCopied, Date().timeIntervalSince(copied) < 2.5 {
+                Text("copied")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+            }
+            Button("Copy") { vm.copyToClipboard() }
+                .keyboardShortcut("c", modifiers: [.command])
+            Button("Quit") { NSApp.terminate(nil) }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+}
+
+struct RecipientTZMenu: View {
+    @ObservedObject var vm: SlotsViewModel
+
+    var body: some View {
+        Menu {
+            if vm.recipientTZID != nil {
+                Button {
+                    vm.recipientTZID = nil
+                } label: {
+                    Label("Same as me", systemImage: "arrow.uturn.backward")
+                }
+                Divider()
+            }
+            if !vm.favoriteTZIDs.isEmpty {
+                Section("Favorites") {
+                    ForEach(vm.favoriteTZIDs, id: \.self) { id in
+                        Button(SlotsViewModel.tzShortName(forID: id)) {
+                            vm.recipientTZID = id
+                        }
+                    }
+                }
+            }
+            Section("Common") {
+                Menu("US") {
+                    tzButton("America/Los_Angeles")
+                    tzButton("America/Denver")
+                    tzButton("America/Chicago")
+                    tzButton("America/New_York")
+                }
+                Menu("Europe") {
+                    tzButton("Europe/London")
+                    tzButton("Europe/Berlin")
+                    tzButton("Europe/Paris")
+                    tzButton("Europe/Madrid")
+                }
+                Menu("Asia · Pacific") {
+                    tzButton("Asia/Tokyo")
+                    tzButton("Asia/Singapore")
+                    tzButton("Asia/Kolkata")
+                    tzButton("Australia/Sydney")
+                }
+                Menu("UTC") {
+                    tzButton("UTC")
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(vm.recipientTZAbbrev)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(vm.recipientIsDifferentFromLocal ? .primary : .tertiary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Recipient timezone")
+    }
+
+    private func tzButton(_ id: String) -> some View {
+        Button(SlotsViewModel.tzShortName(forID: id)) {
+            vm.recipientTZID = id
+        }
+    }
+}
+
+struct SegmentedTabs<T: Hashable>: View {
+    let options: [T]
+    let labelFor: (T) -> String
+    @Binding var selection: T
+    let hotkey: (Int) -> KeyEquivalent?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(options.enumerated()), id: \.offset) { idx, opt in
+                Button(action: { selection = opt }) {
+                    Text(labelFor(opt))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(selection == opt ? Color.accentColor.opacity(0.85) : Color.clear)
+                        )
+                        .foregroundStyle(selection == opt ? Color.white : Color.primary)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .if(hotkey(idx) != nil) { v in
+                    v.keyboardShortcut(hotkey(idx)!, modifiers: [])
+                }
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(Color.secondary.opacity(0.12))
+        )
+    }
+}
+
+struct DayRow: View {
+    let day: DaySlots
+    @ObservedObject var vm: SlotsViewModel
+
+    private static let dayFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "EEE MMM d"; return f
+    }()
+
+    var body: some View {
+        let blocks = vm.displayBlocks(for: day)
+        let firstSubs = vm.firstSubSlotIDs(for: day)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(Self.dayFmt.string(from: day.date).uppercased())
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    Button {
+                        vm.includeAll(in: day)
+                    } label: {
+                        Label("Include all", systemImage: "checkmark.circle")
+                    }
+                    Button {
+                        vm.excludeAll(in: day)
+                    } label: {
+                        Label("Exclude all", systemImage: "xmark.circle")
+                    }
+                    Divider()
+                    Button {
+                        vm.revertDay(day)
+                    } label: {
+                        Label("Revert to original", systemImage: "arrow.uturn.backward")
+                    }
+                }
+
+            if blocks.isEmpty {
+                Text("no blocks")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            } else {
+                FlowLayout(spacing: 5) {
+                    ForEach(blocks) { block in
+                        BlockChip(
+                            block: block,
+                            vm: vm,
+                            slotDuration: vm.duration,
+                            isFirstSubOfParent: firstSubs.contains(block.id)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct BlockChip: View {
+    let block: TimeBlock
+    @ObservedObject var vm: SlotsViewModel
+    let slotDuration: Int
+    let isFirstSubOfParent: Bool
+
+    static let baseCellWidth: CGFloat = 78
+    static let baseCellSpacing: CGFloat = 5
+    static let baseChipHeight: CGFloat = 30
+    static let gridColumns: Int = 3
+
+    private var density: CGFloat { CGFloat(vm.density) }
+
+    /// All chips are 1 grid cell — uniform rows. Event titles truncate; full title in tooltip.
+    private var cells: Int { 1 }
+
+    private var width: CGFloat {
+        Self.baseCellWidth * density
+    }
+    private var chipHeight: CGFloat { Self.baseChipHeight * density }
+    private var timeFontSize: CGFloat { 11 * density }
+    private var titleFontSize: CGFloat { 9 * density }
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "h:mma"
+        f.amSymbol = "a"
+        f.pmSymbol = "p"
+        return f
+    }()
+
+    var body: some View {
+        let included = vm.isIncluded(block)
+        let strike = strikethrough(included: included)
+        let outsideRecipient = vm.isOutsideRecipientHours(block)
+        ZStack(alignment: .topTrailing) {
+            Button(action: { vm.handleTap(block) }) {
+                VStack(spacing: 0) {
+                    Text(Self.timeFmt.string(from: block.start).lowercased())
+                        .font(.system(size: timeFontSize, weight: .medium, design: .monospaced))
+                        .strikethrough(strike, color: .secondary)
+                        .frame(maxWidth: .infinity)
+                    Text(block.title ?? " ")
+                        .font(.system(size: titleFontSize))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .strikethrough(strike, color: .secondary)
+                        .frame(maxWidth: .infinity)
+                        .foregroundStyle(secondaryColor)
+                }
+                .frame(width: width, height: chipHeight)
+                .padding(.horizontal, 4 * density)
+                .padding(.vertical, 3 * density)
+                .background {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(.regularMaterial)
+                            .opacity(0.6)
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(backgroundColor(included: included))
+                        if outsideRecipient {
+                            HatchPattern()
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .opacity(0.55)
+                        }
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(strokeColor(included: included), lineWidth: 0.5)
+                )
+                .foregroundStyle(foregroundColor(included: included))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if block.isSubSlot && isFirstSubOfParent {
+                Button(action: { vm.handleLongPress(block) }) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 7 * density, weight: .bold))
+                        .foregroundStyle(Color.orange)
+                        .frame(width: 14 * density, height: 14 * density)
+                        .background(
+                            Circle().fill(.regularMaterial)
+                        )
+                        .overlay(
+                            Circle().stroke(Color.orange.opacity(0.5), lineWidth: 0.5)
+                        )
+                }
+                .buttonStyle(.plain)
+                .padding(2 * density)
+                .help("Restore event (collapses all sub-slots)")
+            }
+        }
+        .if(block.isSubSlot) { v in
+            v.onLongPressGesture(minimumDuration: 0.45) { vm.handleLongPress(block) }
+                .contextMenu {
+                    Button {
+                        vm.handleLongPress(block)
+                    } label: {
+                        Label("Restore as event", systemImage: "arrow.uturn.backward")
+                    }
+                }
+        }
+        .help(helpText(included: included))
+    }
+
+    private var secondaryColor: Color {
+        if block.isSubSlot { return Color.orange.opacity(0.85) }
+        return .secondary
+    }
+
+    private func backgroundColor(included: Bool) -> Color {
+        if block.isSubSlot {
+            return included ? Color.orange.opacity(0.20) : Color.secondary.opacity(0.10)
+        }
+        if block.isFree {
+            return included ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.10)
+        }
+        return Color.secondary.opacity(0.08)
+    }
+
+    private func strokeColor(included: Bool) -> Color {
+        if block.isSubSlot {
+            return included ? Color.orange.opacity(0.55) : Color.orange.opacity(0.30)
+        }
+        return .clear
+    }
+
+    private func foregroundColor(included: Bool) -> Color {
+        if block.isAvailable && !included { return .secondary }
+        return .primary
+    }
+
+    private func strikethrough(included: Bool) -> Bool {
+        block.isAvailable && !included
+    }
+
+    private func helpText(included: Bool) -> String {
+        var pieces: [String] = []
+        if vm.isOutsideRecipientHours(block) {
+            let t = vm.recipientTimeString(block.start)
+            pieces.append("This is \(t) for them — outside their 9–5.")
+        }
+        switch block.kind {
+        case .free:
+            pieces.append(included ? "Click to exclude this opening." : "Click to include this opening.")
+        case .event(let t):
+            pieces.append("“\(t)” — busy. Click to expand into available slots.")
+        case .subSlot(_, let t):
+            pieces.append(included
+                ? "Available (overridden from “\(t)”). Click to exclude. Long-press to restore."
+                : "Excluded (was “\(t)”). Click to include. Long-press to restore.")
+        }
+        return pieces.joined(separator: " ")
+    }
+}
+
+struct CalendarPickerView: View {
+    @ObservedObject var vm: SlotsViewModel
+    let isOnboarding: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if !isOnboarding {
+                    Button(action: vm.closeSettings) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Text(isOnboarding ? "Choose calendars" : "Settings")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            if isOnboarding {
+                Text("QuickSlots checks these for busy time. Change anytime in settings.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 14) {
+                if !isOnboarding {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("DEFAULT BEHAVIOR")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Picker("", selection: $vm.optMode) {
+                            ForEach(OptMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(vm.optMode.blurb)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Divider()
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(vm.groupedCalendars, id: \.source) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(group.source.uppercased())
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                            ForEach(group.items) { cal in
+                                CalendarRow(
+                                    cal: cal,
+                                    enabled: vm.enabledCalendarIDs.contains(cal.id),
+                                    onToggle: { vm.setCalendarEnabled(cal, enabled: $0) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if !isOnboarding {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("FAVORITE RECIPIENT TIMEZONES")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Text("Shown at the top of the recipient TZ menu.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        FavoriteTZList(vm: vm)
+                    }
+
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("FANTASTICAL OPENINGS")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Text("Optional. Appended to copy as a fallback booking link.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+
+                        FantasticalRow(label: "25-min", text: $vm.fantasticalURL25)
+                        FantasticalRow(label: "40-min", text: $vm.fantasticalURL40)
+                        FantasticalRow(label: "55-min", text: $vm.fantasticalURL55)
+                    }
+
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("SIZE")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        HStack(spacing: 6) {
+                            Text("Smaller").font(.system(size: 9)).foregroundStyle(.tertiary)
+                            Slider(value: $vm.density, in: 0.7...1.2, step: 0.05)
+                            Text("Larger").font(.system(size: 9)).foregroundStyle(.tertiary)
+                        }
+                    }
+
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button(isOnboarding ? "Done" : "Save") {
+                    if isOnboarding { vm.finishOnboarding() } else { vm.closeSettings() }
+                }
+                .keyboardShortcut(.return, modifiers: [])
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+}
+
+struct FavoriteTZList: View {
+    @ObservedObject var vm: SlotsViewModel
+
+    private static let allKnownTZs: [String] = TimeZone.knownTimeZoneIdentifiers.sorted()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(vm.favoriteTZIDs, id: \.self) { id in
+                HStack(spacing: 6) {
+                    Text(SlotsViewModel.tzShortName(forID: id))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button {
+                        vm.removeFavoriteTZ(id)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove favorite")
+                }
+            }
+            Menu {
+                ForEach(Self.allKnownTZs, id: \.self) { id in
+                    if !vm.favoriteTZIDs.contains(id) {
+                        Button(id.replacingOccurrences(of: "_", with: " ")) {
+                            vm.addFavoriteTZ(id)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus.circle")
+                    Text("Add favorite")
+                }
+                .font(.system(size: 11))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+    }
+}
+
+struct FantasticalRow: View {
+    let label: String
+    @Binding var text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 50, alignment: .leading)
+            TextField("https://fantastical.app/…", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+        }
+    }
+}
+
+struct CalendarRow: View {
+    let cal: CalendarInfo
+    let enabled: Bool
+    let onToggle: (Bool) -> Void
+
+    var body: some View {
+        Button(action: { onToggle(!enabled) }) {
+            HStack(spacing: 8) {
+                Image(systemName: enabled ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(enabled ? Color.accentColor : Color.secondary)
+                    .font(.system(size: 13))
+                Circle()
+                    .fill(colorFromCG)
+                    .frame(width: 8, height: 8)
+                Text(cal.title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var colorFromCG: Color {
+        if let c = cal.color { return Color(cgColor: c) }
+        return Color.secondary
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+        if condition { transform(self) } else { self }
+    }
+}
+
+
+struct HatchPattern: View {
+    var stripeSpacing: CGFloat = 4
+    var lineWidth: CGFloat = 0.8
+    var color: Color = .secondary
+
+    var body: some View {
+        Canvas { ctx, size in
+            let diag = size.width + size.height
+            var x: CGFloat = -size.height
+            while x < diag {
+                var path = Path()
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x + size.height, y: size.height))
+                ctx.stroke(path, with: .color(color), lineWidth: lineWidth)
+                x += stripeSpacing
+            }
+        }
+    }
+}
