@@ -21,16 +21,31 @@ enum SlotEngine {
         }
     }
 
+    /// First grid point at or after `date`, where the grid is `anchor + n * step`.
+    /// Used to keep every slot in a day on the same phase regardless of when the
+    /// preceding meeting happened to end.
+    static func gridAlignedStart(onOrAfter date: Date, anchor: Date, step: TimeInterval) -> Date {
+        guard step > 0 else { return date }
+        let delta = (date.timeIntervalSince(anchor)).rounded()
+        if delta <= 0 { return anchor }
+        let steps = (delta / step).rounded(.up)
+        return anchor.addingTimeInterval(steps * step)
+    }
+
     static func generateSlots(
         durationMinutes: Int,
         days: Int = 5,
         windowStartHour: Int = 9,
         windowEndHour: Int = 17,
+        includeWeekends: Bool = false,
+        alignToGrid: Bool = true,
         eventsProvider: (Date, Date) -> [BusyEvent],
         calendar: Calendar = .current,
         now: Date = Date()
     ) -> [DaySlots] {
-        let businessDays = nextBusinessDays(count: days, from: now, calendar: calendar)
+        let businessDays = nextBusinessDays(
+            count: days, from: now, calendar: calendar, includeWeekends: includeWeekends
+        )
         let internalDur = TimeInterval(durationMinutes * 60)
         let spacingDur = TimeInterval(displayDuration(forInternal: durationMinutes) * 60)
         let snap = snapMinutes(forInternal: durationMinutes)
@@ -70,14 +85,26 @@ enum SlotEngine {
                 .filter { $0.1.timeIntervalSince($0.0) >= internalDur }
                 .map { FreeRange(start: $0.0, end: $0.1) }
 
-            // Snap-aligned, non-overlapping slots inside qualifying free ranges
+            // Slots inside each qualifying free range.
+            //
+            // Aligned (default): every slot sits on a grid anchored at the window start,
+            // so the whole day reads 9:00 / 10:00 / 11:00 no matter where meetings fall.
+            // The cost is the fragment before the first grid point — an event ending at
+            // 9:30 leaves 9:30–10:00 unoffered.
+            //
+            // Unaligned: each range starts as early as the snap grid allows, which packs
+            // in more options but lets phase drift per range, so a single day can mix
+            // :00 and :30 starts.
             var freeSlotBlocks: [TimeBlock] = []
             for range in qualifyingRanges {
-                var cursor = roundUp(range.start, toMinutes: snap, calendar: calendar)
+                var cursor = alignToGrid
+                    ? Self.gridAlignedStart(onOrAfter: range.start, anchor: dayStart, step: spacingDur)
+                    : roundUp(range.start, toMinutes: snap, calendar: calendar)
                 while cursor.addingTimeInterval(internalDur) <= range.end {
                     let end = cursor.addingTimeInterval(internalDur)
                     freeSlotBlocks.append(TimeBlock(start: cursor, end: end, kind: .free))
-                    cursor = roundUp(cursor.addingTimeInterval(spacingDur), toMinutes: snap, calendar: calendar)
+                    let next = cursor.addingTimeInterval(spacingDur)
+                    cursor = alignToGrid ? next : roundUp(next, toMinutes: snap, calendar: calendar)
                 }
             }
 
@@ -87,12 +114,19 @@ enum SlotEngine {
         return result
     }
 
-    static func nextBusinessDays(count: Int, from: Date, calendar: Calendar) -> [Date] {
+    /// The next `count` candidate days starting today. Weekends are skipped unless
+    /// `includeWeekends`, in which case this is simply the next `count` calendar days.
+    static func nextBusinessDays(
+        count: Int,
+        from: Date,
+        calendar: Calendar,
+        includeWeekends: Bool = false
+    ) -> [Date] {
         var days: [Date] = []
         var cursor = calendar.startOfDay(for: from)
         while days.count < count {
             let weekday = calendar.component(.weekday, from: cursor)
-            if weekday != 1 && weekday != 7 {
+            if includeWeekends || (weekday != 1 && weekday != 7) {
                 days.append(cursor)
             }
             guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }

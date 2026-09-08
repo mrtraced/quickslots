@@ -16,6 +16,10 @@ struct QuickSlotsApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// The single view model, owned here so the menu-bar menu can drive it directly and
+    /// reflect live state (what's copyable, whether undo is available) in its items.
+    /// `ContentView` observes this same instance.
+    private let viewModel = SlotsViewModel()
     private var statusItem: NSStatusItem!
     private var panel: QuickSlotsPanel!
     private var hostingController: NSHostingController<ContentView>!
@@ -77,12 +81,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             button.title = "QS"
         }
-        button.action = #selector(togglePanel(_:))
+        // Right-click needs its own event: by default NSStatusItem buttons only send on
+        // left mouse up, so a secondary click would just toggle the panel.
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.action = #selector(statusItemClicked(_:))
         button.target = self
     }
 
+    @objc private func statusItemClicked(_ sender: Any?) {
+        let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
+            || NSApp.currentEvent?.modifierFlags.contains(.control) == true
+        if isRightClick {
+            showContextMenu()
+        } else {
+            togglePanel(sender)
+        }
+    }
+
+    /// Secondary-click menu on the menu-bar icon. Assigning `statusItem.menu` and then
+    /// clicking the button is the supported way to pop a menu at the status item; it's
+    /// cleared immediately after so left-click keeps toggling the panel instead of
+    /// opening this menu.
+    private func showContextMenu() {
+        let menu = NSMenu()
+        // We set `isEnabled` from view-model state below, so opt out of AppKit's
+        // responder-chain auto-enabling, which would override it.
+        menu.autoenablesItems = false
+
+        // Masks are explicit because NSMenuItem defaults to ⌘ alone, which would render
+        // Redo as ⌘Z and collide with Undo.
+        let items: [(String, Selector?, String, NSEvent.ModifierFlags, Bool)] = [
+            (panel.isVisible ? "Hide QuickSlots" : "Open QuickSlots",
+             #selector(menuTogglePanel), "", [], true),
+            ("", nil, "", [], true),  // separator
+            ("Copy Times", #selector(menuCopyTimes), "c", .command, viewModel.hasAccess),
+            ("", nil, "", [], true),
+            ("Undo", #selector(menuUndo), "z", .command, viewModel.canUndo),
+            ("Redo", #selector(menuRedo), "z", [.command, .shift], viewModel.canRedo),
+            ("", nil, "", [], true),
+            ("Settings…", #selector(menuOpenSettings), ",", .command, true),
+            ("Keyboard Shortcuts", #selector(menuOpenShortcuts), "", [], true),
+            ("Refresh", #selector(menuRefresh), "r", .command, viewModel.hasAccess),
+            ("", nil, "", [], true),
+            ("About QuickSlots", #selector(menuAbout), "", [], true),
+            ("Quit QuickSlots", #selector(menuQuit), "q", .command, true),
+        ]
+        for (title, selector, key, mask, enabled) in items {
+            guard let selector, !title.isEmpty else { menu.addItem(.separator()); continue }
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
+            item.keyEquivalentModifierMask = mask
+            item.target = self
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuTogglePanel() { togglePanel(nil) }
+
+    /// Items that change which screen is showing need the panel up first, or the user
+    /// picks "Settings…" and nothing appears.
+    private func showingPanel(_ body: () -> Void) {
+        if !panel.isVisible { showPanel() }
+        body()
+    }
+
+    @objc private func menuUndo() { showingPanel { viewModel.undo() } }
+    @objc private func menuRedo() { showingPanel { viewModel.redo() } }
+    @objc private func menuOpenSettings() { showingPanel { viewModel.openSettings() } }
+    @objc private func menuOpenShortcuts() { showingPanel { viewModel.openShortcuts() } }
+    @objc private func menuRefresh() { showingPanel { viewModel.refresh() } }
+
+    /// Copies without opening the panel — the whole point of having it in this menu.
+    /// If the popover has never been shown, `ContentView`'s `.task` hasn't run, so
+    /// `days` is empty and a copy would silently produce "(no openings found)";
+    /// bootstrap first in that case.
+    @objc private func menuCopyTimes() {
+        Task { @MainActor in
+            if viewModel.days.isEmpty { await viewModel.bootstrap() }
+            viewModel.copyToClipboard()
+            hidePanel()
+        }
+    }
+
+    @objc private func menuAbout() {
+        hidePanel()
+        // LSUIElement apps aren't active by default; without this the About window opens
+        // behind whatever the user was looking at.
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
+    @objc private func menuQuit() { NSApp.terminate(nil) }
+
     private func setupPanel() {
-        hostingController = NSHostingController(rootView: ContentView())
+        hostingController = NSHostingController(rootView: ContentView(vm: viewModel))
         // Mirror SwiftUI's intrinsic size into the host's preferredContentSize so we
         // can observe it and resize the panel whenever content height changes (day count,
         // event expansion, screen toggle, etc.). Without this the panel keeps whatever
