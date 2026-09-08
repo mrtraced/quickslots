@@ -5,8 +5,8 @@ options:
     macOS: "26.0"
 settings:
   SWIFT_VERSION: "5.9"
-  MARKETING_VERSION: "0.1.2"
-  CURRENT_PROJECT_VERSION: "3"
+  MARKETING_VERSION: "0.2.0"
+  CURRENT_PROJECT_VERSION: "4"
 targets:
   QuickSlots:
     type: application
